@@ -35,6 +35,7 @@ import jax.numpy as jnp
 from maxtext.common import checkpointing
 from maxtext.common import train_state_nnx
 from maxtext.utils import maxtext_utils
+import numpy as np
 import optax
 import orbax.checkpoint.experimental.emergency.checkpoint_manager as emergency_checkpoint_manager
 
@@ -246,6 +247,107 @@ class TestSetupInitialStateNNX(unittest.TestCase):
     # ...while the optimizer and rng stream stay at their fresh init.
     self.assertEqual(int(restored["optimizer"]["step"]), int(init["optimizer"]["step"]))
     self.assertEqual(int(restored["model"]["dropout"]["rngs"]["count"]), int(init["model"]["dropout"]["rngs"]["count"]))
+
+  def _setup_with_initialization_check(self, manager, init_fn, config):
+    """Restore the checkpoint and assert that concrete initialization is never called."""
+    # Build the abstract target before counting concrete initialization calls.
+    abstract = self._sharded_abstract(init_fn)
+    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    shardings = jax.tree.map(lambda _: repl, abstract)
+    with mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)):
+      concrete_init = mock.Mock(side_effect=init_fn)
+      # Run the real checkpoint-restore path.
+      state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, manager, concrete_init, True)
+    concrete_init.assert_not_called()
+    return state.to_pure_dict()
+
+  def test_full_restore_skips_initialization(self):
+    """Verify that a full restore skips concrete initialization and exactly preserves the saved state."""
+    config = _config()
+    manager = self._manager()
+    self.addCleanup(manager.close)
+    saved = self._train_and_save(manager, _Model, config)
+    restore_init_seed = 999
+    initializer = _init_fn(_Model, restore_init_seed)
+    restored = self._setup_with_initialization_check(manager, initializer, config)
+    self.assertEqual(jax.tree.structure(saved), jax.tree.structure(restored))
+    for expected, actual in zip(jax.tree.leaves(saved), jax.tree.leaves(restored)):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
+  def test_partial_restore_still_initializes(self):
+    """A weights-only restore initializes missing optimizer, RNG and batch-statistics values."""
+    config = _config()
+    manager = self._manager()
+    self.addCleanup(manager.close)
+    saved = self._train_and_save(manager, _Model, config)
+    config.load_parameters_path = str(manager.directory / str(checkpointing.latest_step(manager)))
+    restore_init_seed = 999
+    initializer = _init_fn(_Model, restore_init_seed)
+    initial = nnx.state(initializer()).to_pure_dict()
+    abstract = self._sharded_abstract(initializer)
+    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    shardings = jax.tree.map(lambda _: repl, abstract)
+    concrete_init = mock.Mock(side_effect=initializer)
+    with mock.patch.object(maxtext_utils, "get_abstract_state", return_value=(abstract, None, shardings)):
+      # No manager: load only weights from the saved checkpoint through the real loader.
+      state, *_ = maxtext_utils.setup_initial_state(None, config, self._mesh, None, concrete_init, True)
+    concrete_init.assert_called()
+    restored = state.to_pure_dict()
+    for layer, names in (("linear", ("kernel", "bias")), ("bn", ("scale", "bias"))):
+      for name in names:
+        self.assertTrue(jnp.array_equal(restored["model"][layer][name], saved["model"][layer][name]))
+    for expected, actual in zip(jax.tree.leaves(initial["optimizer"]), jax.tree.leaves(restored["optimizer"])):
+      self.assertTrue(jnp.array_equal(expected, actual))
+    for name in ("mean", "var"):
+      self.assertTrue(jnp.array_equal(initial["model"]["bn"][name], restored["model"]["bn"][name]))
+    for expected, actual in zip(
+        jax.tree.leaves(initial["model"]["dropout"]), jax.tree.leaves(restored["model"]["dropout"])
+    ):
+      self.assertTrue(jnp.array_equal(expected, actual))
+
+  def test_can_reuse_restored_state_rejects_bad_leaves(self):
+    """Only concrete state leaves matching the target shape, dtype and sharding can be reused."""
+    can_reuse = maxtext_utils._can_reuse_restored_state
+    repl = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    abstract = nnx.State({"value": jax.ShapeDtypeStruct((2,), jnp.float32, sharding=repl)})
+    shardings = nnx.State({"value": repl})
+    good = nnx.State({"value": jax.device_put(jnp.ones((2,), jnp.float32), repl)})
+
+    # Accept matching arrays with each supported sharding container.
+    self.assertTrue(can_reuse(good, abstract, shardings))
+    self.assertTrue(can_reuse(good, abstract, shardings.to_pure_dict()))
+    self.assertTrue(can_reuse(good, abstract, [repl]))
+
+    # Deliberately supply invalid restored states; each must reject reuse.
+    self.assertFalse(can_reuse(None, abstract, shardings))
+    self.assertFalse(can_reuse(good.to_pure_dict(), abstract, shardings))
+    self.assertFalse(can_reuse(abstract, abstract, shardings))
+    self.assertFalse(can_reuse(jax.tree.map(np.asarray, good), abstract, shardings))
+    missing = nnx.State({})
+    self.assertFalse(can_reuse(missing, abstract, shardings))
+    wrong_shape = jax.tree.map(lambda x: jnp.zeros(x.shape + (1,), x.dtype), good)
+    self.assertFalse(can_reuse(wrong_shape, abstract, shardings))
+    wrong_dtype = jax.tree.map(lambda x: x.astype(jnp.int16), good)
+    self.assertFalse(can_reuse(wrong_dtype, abstract, shardings))
+    scalar = nnx.State({"value": 1})
+    self.assertFalse(can_reuse(scalar, abstract, shardings))
+
+    # Require valid explicit shardings, even when the abstract leaf has no sharding.
+    unsharded_abstract = nnx.State({"value": jax.ShapeDtypeStruct((2,), jnp.float32)})
+    self.assertTrue(can_reuse(good, unsharded_abstract, shardings))
+    self.assertFalse(can_reuse(good, abstract, nnx.State({"value": None})))
+    self.assertFalse(can_reuse(good, abstract, nnx.State({"value": "x"})))
+    self.assertFalse(can_reuse(good, abstract, nnx.State({})))
+    self.assertFalse(can_reuse(good, abstract.to_pure_dict(), shardings))
+
+    # On multiple devices, reject incompatible target or restored-array placement.
+    other_device = next((device for device in jax.devices() if device != self._mesh.devices.flat[0]), None)
+    if other_device is not None:
+      single_device = jax.sharding.SingleDeviceSharding(other_device)
+      misplaced = jax.tree.map(lambda x: jax.device_put(x, single_device), good)
+      self.assertFalse(single_device.is_equivalent_to(repl, 1))
+      self.assertFalse(can_reuse(good, abstract, nnx.State({"value": single_device})))
+      self.assertFalse(can_reuse(misplaced, abstract, shardings))
 
 
 if __name__ == "__main__":

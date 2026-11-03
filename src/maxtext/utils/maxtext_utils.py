@@ -2240,6 +2240,43 @@ def setup_training_state(data_iterator, config, mesh, checkpoint_manager, init_s
   )
 
 
+def _can_reuse_restored_state(overlay, abstract_state, shardings) -> bool:
+  """Return whether concrete restored arrays match the target state and explicit shardings."""
+  if not isinstance(overlay, nnx.State):
+    max_logging.log("Cannot reuse restored state: restore is not an nnx.State.")
+    return False
+  if not isinstance(abstract_state, nnx.State):
+    max_logging.log("Cannot reuse restored state: abstract target is not an nnx.State.")
+    return False
+  structure = jax.tree.structure(abstract_state)
+  if jax.tree.structure(overlay) != structure:
+    max_logging.log("Cannot reuse restored state: restored and abstract state structures differ.")
+    return False
+  # Sharding containers and variable metadata may differ from the state trees.
+  # The caller must supply shardings in state leaf order, as get_abstract_state does.
+  # This helper checks leaf counts and compatibility, but does not verify sharding paths.
+  value_leaves = jax.tree.leaves(overlay)
+  target_leaves = jax.tree.leaves(abstract_state)
+  sharding_leaves = jax.tree.leaves(shardings, is_leaf=lambda x: isinstance(x, jax.sharding.Sharding))
+  if not (len(value_leaves) == len(target_leaves) == len(sharding_leaves)):
+    max_logging.log("Cannot reuse restored state: leaf counts of restore, target and shardings differ.")
+    return False
+
+  def _matches(value, target, sharding):
+    if not isinstance(value, jax.Array):
+      return False
+    if value.shape != target.shape or value.dtype != target.dtype:
+      return False
+    return isinstance(sharding, jax.sharding.Sharding) and value.sharding.is_equivalent_to(sharding, value.ndim)
+
+  matches = all(map(_matches, value_leaves, target_leaves, sharding_leaves))
+  if not matches:
+    max_logging.log(
+        "Cannot reuse restored state: leaves must be concrete JAX arrays with matching shape, dtype and sharding."
+    )
+  return matches
+
+
 def setup_initial_state(
     data_iterator,
     config,
@@ -2313,40 +2350,65 @@ def setup_initial_state(
     init_state_partial = init_state_fn
     init_state_partial.__name__ = "initialize_state"
 
-    # Always build the concrete init state, then overlay whatever we loaded. Anything the
-    # checkpoint didn't carry (or a params-only load didn't touch) keeps its real init
-    # value, so restore doesn't depend on knowing exactly what was saved.
-    if (
-        is_training
-        and config.optimizer_memory_host_offload
-        and not config.parameter_memory_host_offload
-        and not bool(getattr(config, "selective_host_offload", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
-    ):
-      # Initialize on device first, then move host-offloaded optimizer leaves to pinned_host in a
-      # separate jit; a single jit with mixed memory kinds lets XLA CSE differently sharded zero
-      # broadcasts in pinned_host.
-      device_state_mesh_shardings = jax.tree_util.tree_map(
-          lambda x: x.with_memory_kind("device") if isinstance(x, NamedSharding) else x,
-          state_mesh_shardings,
-          is_leaf=lambda x: isinstance(x, NamedSharding),
+    overlay = None
+    if restored:
+      is_emergency = isinstance(
+          checkpoint_manager,
+          (
+              emergency_checkpoint_manager.CheckpointManager,
+              emergency_replicator_checkpoint_manager.ReplicatorCheckpointManager,
+          ),
       )
-      state = jax.jit(
-          lambda: nnx.state(init_state_partial()),  # Get state only, mapping to out_sharding structure
-          in_shardings=None,
-          out_shardings=device_state_mesh_shardings,
-      )()
-      state = jax.jit(
-          lambda x: x,
-          in_shardings=(device_state_mesh_shardings,),
-          out_shardings=state_mesh_shardings,
-          donate_argnums=(0,),
-      )(state)
+      overlay = restored if is_emergency else restored["items"]
+
+    # Reuse a complete, correctly placed restore without allocating a second model and optimizer.
+    # Partial or params-only restores, DiLoCo, and host or mis-sharded leaves still need initialization.
+    reused_restore = False
+    if overlay is not None and not config.enable_diloco:
+      reused_restore = _can_reuse_restored_state(overlay, unboxed_abstract_state, state_mesh_shardings)
+    if reused_restore:
+      max_logging.log("Restore is complete; skipping concrete state initialization.")
+      state = overlay
     else:
-      state = jax.jit(
-          lambda: nnx.state(init_state_partial()),  # Get state only, mapping to out_sharding structure
-          in_shardings=None,
-          out_shardings=state_mesh_shardings,
-      )()
+      if overlay is not None:
+        max_logging.log(
+            "Building concrete initial state: restore reuse is disabled for DiLoCo."
+            if config.enable_diloco
+            else "Building concrete initial state: restore did not meet the reuse requirements."
+        )
+      # Build concrete state before overlaying a partial or incompatible restore.
+      # Values absent from the checkpoint keep their initialized values.
+      if (
+          is_training
+          and config.optimizer_memory_host_offload
+          and not config.parameter_memory_host_offload
+          and not bool(getattr(config, "selective_host_offload", False))  # jmp-waiver: SILENT_CONFIG_FALLBACK
+      ):
+        # Initialize on device first, then move host-offloaded optimizer leaves to pinned_host in a
+        # separate jit; a single jit with mixed memory kinds lets XLA CSE differently sharded zero
+        # broadcasts in pinned_host.
+        device_state_mesh_shardings = jax.tree_util.tree_map(
+            lambda x: x.with_memory_kind("device") if isinstance(x, NamedSharding) else x,
+            state_mesh_shardings,
+            is_leaf=lambda x: isinstance(x, NamedSharding),
+        )
+        state = jax.jit(
+            lambda: nnx.state(init_state_partial()),  # Get state only, mapping to out_sharding structure
+            in_shardings=None,
+            out_shardings=device_state_mesh_shardings,
+        )()
+        state = jax.jit(
+            lambda x: x,
+            in_shardings=(device_state_mesh_shardings,),
+            out_shardings=state_mesh_shardings,
+            donate_argnums=(0,),
+        )(state)
+      else:
+        state = jax.jit(
+            lambda: nnx.state(init_state_partial()),  # Get state only, mapping to out_sharding structure
+            in_shardings=None,
+            out_shardings=state_mesh_shardings,
+        )()
     if raw_params and native:
       # Lineage-native model: convert the MaxText-layout params into the Lineage layout.
       lineage_adapter.restore_params(state["model"], raw_params, config, mesh)
@@ -2387,15 +2449,7 @@ def setup_initial_state(
       sharded_aligned = _reshard_aligned(target_pure, raw_model_params)
       nnx.update(target_model, sharded_aligned)
 
-    if restored:
-      is_emergency = isinstance(
-          checkpoint_manager,
-          (
-              emergency_checkpoint_manager.CheckpointManager,
-              emergency_replicator_checkpoint_manager.ReplicatorCheckpointManager,
-          ),
-      )
-      overlay = restored if is_emergency else restored["items"]
+    if restored and not reused_restore:
       if not (config.enable_diloco and isinstance(overlay, diloco.DiLoCoTrainState)):
         # Standard Flax NNX branch: overlay weights into the initialized TrainStateNNX.
         overlay_pure_dict = overlay.to_pure_dict() if hasattr(overlay, "to_pure_dict") else overlay
